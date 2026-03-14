@@ -1,0 +1,9 @@
+wallet_address: '{WALLET ADDRESS}'
+telegram_bot_token: {TELEGRAM BOT TOKEN}
+telegram_chat_id: '1899105257'
+poll_interval_seconds: 300
+default_min_apr_percent: 2.0
+position_thresholds:
+- position_id: '{POS ID}'
+  min_apr_percent: 2.0
+starknet_rpc_url: https://starknet-mainnet.g.alchemy.com/starknet/version/rpc/v0_10/{API KEY}
