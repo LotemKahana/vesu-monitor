@@ -1,10 +1,6 @@
 """
-Starknet RPC client: fetch pool ABI via getClassAt, call pool view functions via starknet-py Contract.
-
-Pool view function names and semantics are taken from the official Vesu V2 Pool interface (IPool trait):
-- https://github.com/vesuxyz/vesu-v2 (src/pool.cairo)
-- https://docs.vesu.xyz/developers/core/architecture
-- AssetConfig / utilization / interest_rate formulas: docs.vesu.xyz/explore/glossary and vesu-v2 src/data_model.cairo, common.cairo
+Starknet RPC client: call pool view functions via starknet-py Contract.
+ABIs are minimal entries in abi_constants.py to avoid getClassAt at runtime.
 """
 
 import asyncio
@@ -12,6 +8,14 @@ import json
 import logging
 from collections.abc import Mapping
 from typing import TypedDict
+
+from abi_constants import (
+    LST_MINTING_CURVE_ABI,
+    LST_REWARD_SUPPLIER_ABI,
+    LST_STAKING_ABI,
+    POOL_ABI,
+    PRAGMA_ORACLE_ABI,
+)
 
 from starknet_py.contract import Contract
 from starknet_py.net.client_models import SierraContractClass
@@ -53,8 +57,23 @@ PositionLike = dict[str, object]
 PoolFromChain = dict[str, object]
 
 
-def _get_contract(client: FullNodeClient, contract_address: str) -> Contract:
-    """Fetch contract class at address and return a starknet-py Contract. Raises OnChainError on failure."""
+def _get_contract(
+    client: FullNodeClient,
+    contract_address: str,
+    abi: list[AbiEntry] | None = None,
+) -> Contract:
+    """Build Contract from client and address. If abi is provided, use it (no getClassAt). Else fetch via get_class_at."""
+    if abi is not None:
+        cairo_version = 1  # Sierra (Cairo 2)
+        try:
+            return Contract(
+                address=contract_address,
+                abi=abi,
+                provider=client,
+                cairo_version=cairo_version,
+            )
+        except Exception as e:
+            raise OnChainError(f"Contract init failed for {contract_address[:18]}...: {e}") from e
     try:
         contract_class = client.get_class_at_sync(
             contract_address=contract_address,
@@ -64,14 +83,14 @@ def _get_contract(client: FullNodeClient, contract_address: str) -> Contract:
         raise OnChainError(f"get_class_at failed for {contract_address[:18]}...: {e}") from e
     if contract_class.abi is None:
         raise OnChainError(f"Contract at {contract_address[:18]}... returned no ABI")
-    abi = ContractAbiResolver.get_abi_from_contract_class(contract_class)
-    if isinstance(abi, str):
-        abi = json.loads(abi)
+    resolved_abi = ContractAbiResolver.get_abi_from_contract_class(contract_class)
+    if isinstance(resolved_abi, str):
+        resolved_abi = json.loads(resolved_abi)
     cairo_version = 1 if isinstance(contract_class, SierraContractClass) else 0
     try:
         return Contract(
             address=contract_address,
-            abi=abi,
+            abi=resolved_abi,
             provider=client,
             cairo_version=cairo_version,
         )
@@ -79,8 +98,23 @@ def _get_contract(client: FullNodeClient, contract_address: str) -> Contract:
         raise OnChainError(f"Contract init failed for {contract_address[:18]}...: {e}") from e
 
 
-async def _get_contract_async(client: FullNodeClient, contract_address: str) -> Contract:
-    """Fetch contract class at address and return a starknet-py Contract (async). Raises OnChainError on failure."""
+async def _get_contract_async(
+    client: FullNodeClient,
+    contract_address: str,
+    abi: list[AbiEntry] | None = None,
+) -> Contract:
+    """Build Contract (async). If abi is provided, use it (no getClassAt). Else fetch via get_class_at."""
+    if abi is not None:
+        cairo_version = 1
+        try:
+            return Contract(
+                address=contract_address,
+                abi=abi,
+                provider=client,
+                cairo_version=cairo_version,
+            )
+        except Exception as e:
+            raise OnChainError(f"Contract init failed for {contract_address[:18]}...: {e}") from e
     try:
         contract_class = await client.get_class_at(
             contract_address=contract_address,
@@ -90,14 +124,14 @@ async def _get_contract_async(client: FullNodeClient, contract_address: str) -> 
         raise OnChainError(f"get_class_at failed for {contract_address[:18]}...: {e}") from e
     if contract_class.abi is None:
         raise OnChainError(f"Contract at {contract_address[:18]}... returned no ABI")
-    abi = ContractAbiResolver.get_abi_from_contract_class(contract_class)
-    if isinstance(abi, str):
-        abi = json.loads(abi)
+    resolved_abi = ContractAbiResolver.get_abi_from_contract_class(contract_class)
+    if isinstance(resolved_abi, str):
+        resolved_abi = json.loads(resolved_abi)
     cairo_version = 1 if isinstance(contract_class, SierraContractClass) else 0
     try:
         return Contract(
             address=contract_address,
-            abi=abi,
+            abi=resolved_abi,
             provider=client,
             cairo_version=cairo_version,
         )
@@ -106,8 +140,13 @@ async def _get_contract_async(client: FullNodeClient, contract_address: str) -> 
 
 
 def _get_pool_contract(client: FullNodeClient, pool_address: str) -> Contract:
-    """Fetch pool class and return a starknet-py Contract instance. Raises OnChainError on failure."""
-    return _get_contract(client, pool_address)
+    """Return pool Contract. Uses hardcoded POOL_ABI when non-empty, else getClassAt."""
+    return _get_contract(client, pool_address, abi=POOL_ABI if POOL_ABI else None)
+
+
+async def _get_pool_contract_async(client: FullNodeClient, pool_address: str) -> Contract:
+    """Async: return pool Contract. Uses hardcoded POOL_ABI when non-empty, else getClassAt."""
+    return await _get_contract_async(client, pool_address, abi=POOL_ABI if POOL_ABI else None)
 
 
 def fetch_pool_abi(client: FullNodeClient, pool_address: str) -> list[AbiEntry]:
@@ -160,7 +199,9 @@ def _get_pragma_spot_price(client: FullNodeClient, pair_id: int) -> tuple[int, i
     Fetch spot/conversion price from Pragma oracle. get_data(SpotEntry(pair_id), Median).
     Returns (price, decimals) with price in 10**decimals units. Raises OnChainError on failure.
     """
-    oracle = _get_contract(client, PRAGMA_ORACLE_ADDRESS)
+    oracle = _get_contract(
+        client, PRAGMA_ORACLE_ADDRESS, abi=PRAGMA_ORACLE_ABI if PRAGMA_ORACLE_ABI else None
+    )
     if "get_data" not in oracle.functions:
         raise OnChainError("Pragma oracle has no get_data view")
     # starknet-py expects enum as dict with variant name: {"VariantName": value}; unit variant as {"Median": None}
@@ -247,9 +288,15 @@ def get_lst_apr_decimal(client: FullNodeClient, symbol: str) -> float:
     if sym not in LST_SYMBOLS_STRK and sym not in LST_SYMBOLS_BTC:
         return 0.0
 
-    curve = _get_contract(client, LST_MINTING_CURVE_ADDRESS)
-    staking = _get_contract(client, LST_STAKING_CONTRACT_ADDRESS)
-    reward_supplier = _get_contract(client, LST_REWARD_SUPPLIER_ADDRESS)
+    curve = _get_contract(
+        client, LST_MINTING_CURVE_ADDRESS, abi=LST_MINTING_CURVE_ABI if LST_MINTING_CURVE_ABI else None
+    )
+    staking = _get_contract(
+        client, LST_STAKING_CONTRACT_ADDRESS, abi=LST_STAKING_ABI if LST_STAKING_ABI else None
+    )
+    reward_supplier = _get_contract(
+        client, LST_REWARD_SUPPLIER_ADDRESS, abi=LST_REWARD_SUPPLIER_ABI if LST_REWARD_SUPPLIER_ABI else None
+    )
 
     yearly_mint = _view_single_felt(curve, "yearly_mint")
     alpha = _view_single_felt(reward_supplier, "get_alpha")
@@ -499,7 +546,7 @@ async def get_pool_rates_from_chain_async(
     Async: fetch pool state from chain and compute per-asset supply_apr and borrow_apr (decimal 0-1).
     Raises OnChainError if pool or any asset fails. Returns dict keyed by asset_address.
     """
-    contract = await _get_contract_async(client, pool_address)
+    contract = await _get_pool_contract_async(client, pool_address)
     if POOL_VIEW_ASSET_CONFIG not in contract.functions:
         raise OnChainError(
             f"Pool ABI has no '{POOL_VIEW_ASSET_CONFIG}'; ensure the contract is Vesu V2 Pool"
