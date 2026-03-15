@@ -7,6 +7,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# Default: run monitor (config path overridden by compose or run)
+# UI is main process (listens on PORT); monitor runs in background thread
 ENV VESU_CONFIG=/config/config.yaml
-CMD ["python", "monitor.py", "-c", "/config/config.yaml"]
+CMD ["python", "start.py"]
