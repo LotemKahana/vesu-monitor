@@ -45,6 +45,20 @@ AssetConfigResult = (
 AbiEntry = dict[str, object]
 
 
+def _u256_to_int(value: object) -> int:
+    """Convert u256 (low, high) tuple or dict to Python int. Plain int passed through."""
+    if isinstance(value, int):
+        return value
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        low, high = int(value[0]), int(value[1])
+        return low + (high << 128)
+    if isinstance(value, (list, tuple)) and len(value) == 1:
+        return _u256_to_int(value[0])
+    if isinstance(value, dict) and "low" in value and "high" in value:
+        return int(value["low"]) + (int(value["high"]) << 128)
+    return int(value)
+
+
 class _RateApiValue(TypedDict):
     value: str
     decimals: int
@@ -80,6 +94,7 @@ def _get_contract(
             block_number="latest",
         )
     except Exception as e:
+        logger.debug("get_class_at failed for %s: %s", contract_address[:18], e)
         raise OnChainError(f"get_class_at failed for {contract_address[:18]}...: {e}") from e
     if contract_class.abi is None:
         raise OnChainError(f"Contract at {contract_address[:18]}... returned no ABI")
@@ -121,6 +136,7 @@ async def _get_contract_async(
             block_number="latest",
         )
     except Exception as e:
+        logger.debug("get_class_at failed for %s: %s", contract_address[:18], e)
         raise OnChainError(f"get_class_at failed for {contract_address[:18]}...: {e}") from e
     if contract_class.abi is None:
         raise OnChainError(f"Contract at {contract_address[:18]}... returned no ABI")
@@ -350,25 +366,31 @@ def _parse_asset_config_result(result: AssetConfigResult | None) -> dict[str, in
         if isinstance(result, (list, tuple)) and len(result) == 1:
             d = result[0]
             if isinstance(d, dict) or (hasattr(d, "keys") and hasattr(d, "__getitem__")):
+                def _get(key: str, default: int = 0) -> int:
+                    v = d.get(key, default) if hasattr(d, "get") else getattr(d, key, default)
+                    return _u256_to_int(v) if v else default
                 return {
-                    "total_nominal_debt": int(d.get("total_nominal_debt", 0) or 0),
-                    "reserve": int(d.get("reserve", 0) or 0),
-                    "scale": int(d.get("scale", SCALE) or SCALE),
-                    "last_updated": int(d.get("last_updated", 0) or 0),
-                    "last_rate_accumulator": int(d.get("last_rate_accumulator", SCALE) or SCALE),
-                    "last_full_utilization_rate": int(d.get("last_full_utilization_rate", 0) or 0),
-                    "fee_rate": int(d.get("fee_rate", 0) or 0),
+                    "total_nominal_debt": _get("total_nominal_debt", 0),
+                    "reserve": _get("reserve", 0),
+                    "scale": _get("scale", SCALE) or SCALE,
+                    "last_updated": int(d.get("last_updated", 0) or 0) if hasattr(d, "get") else int(getattr(d, "last_updated", 0) or 0),
+                    "last_rate_accumulator": _get("last_rate_accumulator", SCALE) or SCALE,
+                    "last_full_utilization_rate": _get("last_full_utilization_rate", 0),
+                    "fee_rate": _get("fee_rate", 0),
                 }
         # Fallback: attribute-style (e.g. named tuple)
         if hasattr(result, "reserve"):
+            def _attr(key: str, default: int = 0) -> int:
+                v = getattr(result, key, default) or default
+                return _u256_to_int(v) if key != "last_updated" else int(v)
             return {
-                "total_nominal_debt": int(getattr(result, "total_nominal_debt", 0) or 0),
-                "reserve": int(getattr(result, "reserve", 0) or 0),
-                "scale": int(getattr(result, "scale", SCALE) or SCALE),
+                "total_nominal_debt": _attr("total_nominal_debt", 0),
+                "reserve": _attr("reserve", 0),
+                "scale": _attr("scale", SCALE) or SCALE,
                 "last_updated": int(getattr(result, "last_updated", 0) or 0),
-                "last_rate_accumulator": int(getattr(result, "last_rate_accumulator", SCALE) or SCALE),
-                "last_full_utilization_rate": int(getattr(result, "last_full_utilization_rate", 0) or 0),
-                "fee_rate": int(getattr(result, "fee_rate", 0) or 0),
+                "last_rate_accumulator": _attr("last_rate_accumulator", SCALE) or SCALE,
+                "last_full_utilization_rate": _attr("last_full_utilization_rate", 0),
+                "fee_rate": _attr("fee_rate", 0),
             }
     except (TypeError, ValueError) as e:
         raise OnChainError(f"parse_asset_config failed: {e}") from e
@@ -422,12 +444,12 @@ def _compute_borrow_and_supply_apr(
             addr_int, utilization, last_updated, last_full_util, block_number="latest"
         )
     except Exception as e:
-        raise OnChainError(f"interest_rate call failed for {asset_addr[:18]}...: {e}") from e
+        raise OnChainError(f"interest_rate call failed for {asset_addr[:18]}...: {e!r}") from e
     if isinstance(ir_result, (list, tuple)) and len(ir_result) >= 1:
-        interest_rate_scaled = int(ir_result[0])
+        interest_rate_scaled = _u256_to_int(ir_result[0])
     else:
         try:
-            interest_rate_scaled = int(ir_result)
+            interest_rate_scaled = _u256_to_int(ir_result)
         except (TypeError, ValueError) as e:
             raise OnChainError(f"interest_rate returned unexpected value: {ir_result!r}") from e
     rate_per_second = interest_rate_scaled / SCALE
@@ -484,12 +506,12 @@ async def _compute_borrow_and_supply_apr_async(
             addr_int, utilization, last_updated, last_full_util, block_number="latest"
         )
     except Exception as e:
-        raise OnChainError(f"interest_rate call failed for {asset_addr[:18]}...: {e}") from e
+        raise OnChainError(f"interest_rate call failed for {asset_addr[:18]}...: {e!r}") from e
     if isinstance(ir_result, (list, tuple)) and len(ir_result) >= 1:
-        interest_rate_scaled = int(ir_result[0])
+        interest_rate_scaled = _u256_to_int(ir_result[0])
     else:
         try:
-            interest_rate_scaled = int(ir_result)
+            interest_rate_scaled = _u256_to_int(ir_result)
         except (TypeError, ValueError) as e:
             raise OnChainError(f"interest_rate returned unexpected value: {ir_result!r}") from e
     rate_per_second = interest_rate_scaled / SCALE
@@ -529,7 +551,7 @@ def get_pool_rates_from_chain(
                 addr_int, block_number="latest"
             )
         except Exception as e:
-            raise OnChainError(f"asset_config call failed for {asset_addr[:18]}...: {e}") from e
+            raise OnChainError(f"asset_config call failed for {asset_addr[:18]}...: {e!r}") from e
         cfg = _parse_asset_config_result(result)
         rates = _compute_borrow_and_supply_apr(contract, asset_addr, cfg)
         supply_apr, borrow_apr = rates
@@ -565,7 +587,7 @@ async def get_pool_rates_from_chain_async(
                 addr_int, block_number="latest"
             )
         except Exception as e:
-            raise OnChainError(f"asset_config call failed for {asset_addr[:18]}...: {e}") from e
+            raise OnChainError(f"asset_config call failed for {asset_addr[:18]}...: {e!r}") from e
         cfg = _parse_asset_config_result(result)
         supply_apr, borrow_apr = await _compute_borrow_and_supply_apr_async(contract, asset_addr, cfg)
         out[asset_addr] = {"supply_apr": supply_apr, "borrow_apr": borrow_apr}

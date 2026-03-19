@@ -30,8 +30,18 @@ def send_telegram_message(
             timeout=15,
         )
         r.raise_for_status()
+        logger.info("Telegram message sent")
     except requests.RequestException as e:
+        logger.warning("Telegram send failed: %s", e)
         raise TelegramError(f"Telegram send failed: {e}") from e
+
+
+def format_error_message(errors: list[str]) -> str:
+    """Format a list of error strings into one Telegram message."""
+    lines = ["Vesu monitor error(s):"]
+    for e in errors:
+        lines.append(f"• {e}")
+    return "\n".join(lines)
 
 
 def format_below_threshold_message(positions: list[AprThresholdResult]) -> str:

@@ -22,6 +22,7 @@ def fetch_positions(wallet_address: str) -> list[PositionFromApi]:
         r = requests.get(url, timeout=30)
         r.raise_for_status()
     except requests.RequestException as e:
+        logger.warning("Positions API request failed: %s", e)
         raise VesuApiError(f"Positions API request failed: {e}") from e
     try:
         data = r.json()
@@ -34,4 +35,5 @@ def fetch_positions(wallet_address: str) -> list[PositionFromApi]:
         raise VesuApiError("Positions API response missing 'data' key")
     if not isinstance(raw, list):
         raise VesuApiError(f"Positions API response 'data' must be a list, got {type(raw).__name__}")
+    logger.info("Fetched %s position(s) for wallet", len(raw))
     return raw

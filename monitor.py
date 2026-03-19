@@ -12,7 +12,7 @@ from pathlib import Path
 from apr import position_apr_and_threshold
 from config import load_config, ValidatedConfig
 from exceptions import VesuMonitoringError
-from telegram_notify import format_below_threshold_message, send_telegram_message
+from telegram_notify import format_below_threshold_message, format_error_message, send_telegram_message
 from vesu_api import fetch_positions
 
 try:
@@ -73,17 +73,36 @@ async def run_one_check_async(config: ValidatedConfig) -> None:
         sync_client = FullNodeClient(node_url=cfg["starknet_rpc_url"])
         return position_apr_and_threshold(p, pool, cfg, sync_client)
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     results = []
+    errors: list[str] = []
     for pos, pool_result in zip(valid_positions, pools):
         if isinstance(pool_result, BaseException):
-            logger.warning("Pool build failed for position %s: %s", pos.get("id"), pool_result)
+            msg = f"Pool build failed for position {pos.get('id')}: {pool_result}"
+            logger.warning(msg)
+            errors.append(msg)
             continue
         row = await loop.run_in_executor(
             None,
             lambda p=pos, pool=pool_result, cfg=config: _run_apr(cfg, p, pool),
         )
         results.append(row)
+
+    if errors:
+        cooldown_sec = config["alert_cooldown_seconds"]
+        now = time.time()
+        last_error_alert: dict[str, float] = getattr(run_one_check_async, "_last_error_alert", {})
+        run_one_check_async._last_error_alert = last_error_alert  # type: ignore[attr-defined]
+        if now - last_error_alert.get("errors", 0) >= cooldown_sec:
+            last_error_alert["errors"] = now
+            try:
+                send_telegram_message(
+                    config["telegram_bot_token"],
+                    config["telegram_chat_id"],
+                    format_error_message(errors),
+                )
+            except Exception:
+                logger.warning("Failed to send error notification to Telegram")
 
     below = [r for r in results if r["below_threshold"]]
     if not below:
@@ -149,11 +168,21 @@ def main() -> None:
             sys.exit(1)
         try:
             asyncio.run(run_one_check_async(config))
-        except VesuMonitoringError:
+        except VesuMonitoringError as e:
             logger.exception("Check failed")
+            try:
+                send_telegram_message(
+                    config["telegram_bot_token"],
+                    config["telegram_chat_id"],
+                    format_error_message([f"Check failed: {e}"]),
+                )
+            except Exception:
+                pass
             sys.exit(1)
         interval = config["poll_interval_seconds"]
+        logger.info("Next check in %s seconds", interval)
         time.sleep(interval)
+        logger.info("Woke up after sleep, starting next check")
 
 
 if __name__ == "__main__":

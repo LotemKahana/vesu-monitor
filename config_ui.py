@@ -4,14 +4,19 @@ Run: python config_ui.py (or VESU_CONFIG=path python config_ui.py), open http://
 """
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 
+import secrets
+
 import yaml
-from flask import Flask, redirect, render_template_string, request, url_for
+from flask import Flask, redirect, render_template_string, request, session, url_for
+
+logger = logging.getLogger(__name__)
 
 from apr import position_apr_and_threshold, resolve_min_apr_for_position
-from config import load_config
+from config import load_config, validate_config
 from exceptions import AprError, ConfigError, OnChainError, VesuApiError
 from vesu_api import fetch_positions
 
@@ -21,8 +26,53 @@ except ImportError:
     FullNodeClient = None  # type: ignore[misc, assignment]
     build_pool_from_chain_async = None
 
+try:
+    from google.cloud import secretmanager
+    from google.cloud.secretmanager_v1.types import SecretPayload
+
+    _secretmanager_available = True
+except ImportError:
+    secretmanager = None  # type: ignore[assignment]
+    SecretPayload = None  # type: ignore[misc, assignment]
+    _secretmanager_available = False
+
 app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", secrets.token_hex(32))
 CONFIG_PATH = Path(os.environ.get("VESU_CONFIG", "config.yaml"))
+
+UI_PASSWORD = os.environ.get("UI_PASSWORD", "")
+TRIGGER_SECRET = os.environ.get("TRIGGER_SECRET", "")
+
+
+def _is_authenticated() -> bool:
+    return not UI_PASSWORD or session.get("authenticated") is True
+
+
+def _is_cloud_run() -> bool:
+    """True when running on Cloud Run (K_SERVICE is set)."""
+    return bool(os.environ.get("K_SERVICE"))
+
+
+def _get_project_id() -> str | None:
+    """GCP project ID from env (Cloud Run sets GOOGLE_CLOUD_PROJECT)."""
+    return os.environ.get("GCP_PROJECT_ID") or os.environ.get("GOOGLE_CLOUD_PROJECT") or None
+
+
+def _add_secret_version(secret_id: str, payload_bytes: bytes) -> None:
+    """Add a new version to the given secret in Secret Manager. Raises on failure."""
+    if not _secretmanager_available or secretmanager is None:
+        raise RuntimeError("google-cloud-secret-manager is required for saving on Cloud Run")
+    project_id = _get_project_id()
+    if not project_id:
+        raise ValueError(
+            "GCP project ID required for Secret Manager; set GOOGLE_CLOUD_PROJECT or GCP_PROJECT_ID"
+        )
+    parent = f"projects/{project_id}/secrets/{secret_id}"
+    client = secretmanager.SecretManagerServiceClient()
+    client.add_secret_version(
+        parent=parent,
+        payload=SecretPayload(data=payload_bytes),
+    )
 
 
 def _load_raw_config() -> dict:
@@ -186,15 +236,87 @@ INDEX_HTML = """
   {% endif %}
 
   {% if save_success %}
+    {% if save_via_secret_manager %}
+  <p class="success">Config updated in Secret Manager. Restart or redeploy the Cloud Run service for the new config to take effect.</p>
+    {% else %}
   <p class="success">Config saved. Monitor will use new thresholds on next cycle.</p>
+    {% endif %}
   {% endif %}
 </body>
 </html>
 """
 
 
+LOGIN_HTML = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Vesu APR — Login</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 400px; margin: 6rem auto; padding: 0 1rem; }
+    input { width: 100%; padding: 0.4rem; margin-top: 0.3rem; box-sizing: border-box; }
+    button { margin-top: 0.75rem; padding: 0.4rem 1rem; cursor: pointer; }
+    .error { color: #c00; margin-top: 0.5rem; }
+  </style>
+</head>
+<body>
+  <h2>Vesu APR Monitor</h2>
+  <form method="post">
+    <label>Password <input type="password" name="password" autofocus></label>
+    {% if error %}<p class="error">{{ error }}</p>{% endif %}
+    <button type="submit">Login</button>
+  </form>
+</body>
+</html>
+"""
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        if request.form.get("password") == UI_PASSWORD:
+            session["authenticated"] = True
+            return redirect(url_for("index"))
+        return render_template_string(LOGIN_HTML, error="Incorrect password")
+    return render_template_string(LOGIN_HTML, error=None)
+
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+
+@app.route("/trigger", methods=["POST"])
+def trigger():
+    """Run one monitoring check. Called by Cloud Scheduler every 5 minutes."""
+    if TRIGGER_SECRET and request.headers.get("X-Trigger-Secret") != TRIGGER_SECRET:
+        return {"error": "Unauthorized"}, 403
+    try:
+        from monitor import run_one_check_async
+        config = load_config(str(CONFIG_PATH))
+    except Exception as e:
+        logger.error("Trigger: config load failed: %s", e)
+        return {"error": str(e)}, 500
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(run_one_check_async(config))
+    except Exception as e:
+        logger.error("Trigger: check failed: %s", e)
+        return {"error": str(e)}, 500
+    finally:
+        loop.close()
+
+    return {"ok": True}, 200
+
+
 @app.route("/")
 def index():
+    if not _is_authenticated():
+        return redirect(url_for("login"))
     config_error = None
     wallet_address = ""
     default_min_apr_percent = 5.0
@@ -212,14 +334,18 @@ def index():
         positions=None,
         load_errors=None,
         save_success=request.args.get("saved"),
+        save_via_secret_manager=False,
     )
 
 
 @app.route("/load", methods=["POST"])
 def load():
+    if not _is_authenticated():
+        return redirect(url_for("login"))
     wallet_address = (request.form.get("wallet_address") or "").strip()
     if not wallet_address:
         return redirect(url_for("index"))
+    logger.info("Load positions for wallet %s...", wallet_address[:18] + "..." if len(wallet_address) > 18 else wallet_address)
     try:
         default_min = float(request.form.get("default_min_apr_percent") or 5)
     except (TypeError, ValueError):
@@ -243,6 +369,7 @@ def load():
             positions=None,
             load_errors=None,
             save_success=False,
+            save_via_secret_manager=False,
         )
 
     # Pre-fill min APR from current config when form didn't submit a value (e.g. first Load)
@@ -275,11 +402,15 @@ def load():
         positions=positions,
         load_errors=load_errors,
         save_success=False,
+        save_via_secret_manager=False,
     )
 
 
 @app.route("/save", methods=["POST"])
 def save():
+    if not _is_authenticated():
+        return redirect(url_for("login"))
+    logger.info("Save config")
     wallet_address = (request.form.get("wallet_address") or "").strip()
     try:
         default_min = float(request.form.get("default_min_apr_percent") or 5)
@@ -305,10 +436,149 @@ def save():
                 pass
     raw["position_thresholds"] = thresholds
 
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        yaml.safe_dump(raw, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    yaml_bytes = yaml.safe_dump(
+        raw,
+        default_flow_style=False,
+        allow_unicode=True,
+        sort_keys=False,
+    ).encode("utf-8")
 
-    # Re-render the same view (table + form) with "Config saved" green text, no redirect
+    try:
+        with open(CONFIG_PATH, "wb") as f:
+            f.write(yaml_bytes)
+    except OSError:
+        # Read-only filesystem (e.g. Cloud Run secret mount). Use Secret Manager only on Cloud Run.
+        config_error = None
+        load_errors = None
+        positions = []
+        if not _is_cloud_run():
+            config_error = "Config file is read-only; cannot save."
+            try:
+                config_base = validate_config(raw)
+                positions, errs = _get_positions_with_apr(
+                    wallet_address, default_min, form_min_by_id, config_base
+                )
+                if errs:
+                    load_errors = "; ".join(errs[:5])
+                    if len(errs) > 5:
+                        load_errors += f" (+{len(errs) - 5} more)"
+            except Exception as e:
+                load_errors = str(e)
+            return render_template_string(
+                INDEX_HTML,
+                config_error=config_error,
+                wallet_address=wallet_address,
+                default_min_apr_percent=default_min,
+                positions=positions,
+                load_errors=load_errors,
+                save_success=False,
+                save_via_secret_manager=False,
+            )
+        secret_id = os.environ.get("VESU_CONFIG_SECRET")
+        if not secret_id:
+            config_error = (
+                "Config is read-only. Set VESU_CONFIG_SECRET to save via Secret Manager."
+            )
+            try:
+                config_base = validate_config(raw)
+                positions, errs = _get_positions_with_apr(
+                    wallet_address, default_min, form_min_by_id, config_base
+                )
+                if errs:
+                    load_errors = "; ".join(errs[:5])
+                    if len(errs) > 5:
+                        load_errors += f" (+{len(errs) - 5} more)"
+            except Exception as e:
+                load_errors = str(e)
+            return render_template_string(
+                INDEX_HTML,
+                config_error=config_error,
+                wallet_address=wallet_address,
+                default_min_apr_percent=default_min,
+                positions=positions,
+                load_errors=load_errors,
+                save_success=False,
+                save_via_secret_manager=False,
+            )
+        if not _secretmanager_available:
+            config_error = (
+                "google-cloud-secret-manager dependency is required for saving on Cloud Run."
+            )
+            try:
+                config_base = validate_config(raw)
+                positions, errs = _get_positions_with_apr(
+                    wallet_address, default_min, form_min_by_id, config_base
+                )
+                if errs:
+                    load_errors = "; ".join(errs[:5])
+                    if len(errs) > 5:
+                        load_errors += f" (+{len(errs) - 5} more)"
+            except Exception as e:
+                load_errors = str(e)
+            return render_template_string(
+                INDEX_HTML,
+                config_error=config_error,
+                wallet_address=wallet_address,
+                default_min_apr_percent=default_min,
+                positions=positions,
+                load_errors=load_errors,
+                save_success=False,
+                save_via_secret_manager=False,
+            )
+        try:
+            _add_secret_version(secret_id, yaml_bytes)
+        except Exception as e:
+            logger.warning("Secret Manager save failed: %s", e)
+            config_error = f"Failed to update Secret Manager: {e}"
+            positions = []
+            try:
+                config_base = validate_config(raw)
+                positions, errs = _get_positions_with_apr(
+                    wallet_address, default_min, form_min_by_id, config_base
+                )
+                if errs:
+                    load_errors = "; ".join(errs[:5])
+                    if len(errs) > 5:
+                        load_errors += f" (+{len(errs) - 5} more)"
+            except Exception as e2:
+                load_errors = str(e2)
+            return render_template_string(
+                INDEX_HTML,
+                config_error=config_error,
+                wallet_address=wallet_address,
+                default_min_apr_percent=default_min,
+                positions=positions,
+                load_errors=load_errors,
+                save_success=False,
+                save_via_secret_manager=False,
+            )
+        # Success: re-render using validated raw (do not re-read file).
+        logger.info("Config saved to Secret Manager")
+        config_base = validate_config(raw)
+        load_errors = None
+        try:
+            positions, errs = _get_positions_with_apr(
+                wallet_address, default_min, form_min_by_id, config_base
+            )
+            if errs:
+                load_errors = "; ".join(errs[:5])
+                if len(errs) > 5:
+                    load_errors += f" (+{len(errs) - 5} more)"
+        except Exception as e:
+            load_errors = str(e)
+        return render_template_string(
+            INDEX_HTML,
+            config_error=None,
+            wallet_address=wallet_address,
+            default_min_apr_percent=default_min,
+            positions=positions,
+            load_errors=load_errors,
+            save_success=True,
+            save_via_secret_manager=True,
+        )
+
+    # File write succeeded: keep current behavior.
+    logger.info("Config saved to file")
     config_error = None
     try:
         config_base = load_config(str(CONFIG_PATH))
@@ -322,11 +592,14 @@ def save():
             positions=None,
             load_errors=None,
             save_success=True,
+            save_via_secret_manager=False,
         )
     load_errors = None
     positions = []
     try:
-        positions, errs = _get_positions_with_apr(wallet_address, default_min, form_min_by_id, config_base)
+        positions, errs = _get_positions_with_apr(
+            wallet_address, default_min, form_min_by_id, config_base
+        )
         if errs:
             load_errors = "; ".join(errs[:5])
             if len(errs) > 5:
@@ -341,10 +614,17 @@ def save():
         positions=positions,
         load_errors=load_errors,
         save_success=True,
+        save_via_secret_manager=False,
     )
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
     host = os.environ.get("FLASK_HOST", "0.0.0.0")
     port = int(os.environ.get("PORT", "5000"))
+    logger.info("Starting UI on %s:%s", host, port)
     app.run(host=host, port=port, debug=False)
