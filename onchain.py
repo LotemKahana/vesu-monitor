@@ -403,6 +403,7 @@ def _compute_borrow_and_supply_apr(
     contract: Contract,
     asset_addr: str,
     cfg: dict[str, int],
+    block_number: int | str = "latest",
 ) -> tuple[float, float]:
     """
     Compute borrow_apr and supply_apr (decimal 0-1) per Vesu glossary.
@@ -441,7 +442,7 @@ def _compute_borrow_and_supply_apr(
         )
     try:
         ir_result = contract.functions[POOL_VIEW_INTEREST_RATE].call_sync(
-            addr_int, utilization, last_updated, last_full_util, block_number="latest"
+            addr_int, utilization, last_updated, last_full_util, block_number=block_number
         )
     except Exception as e:
         raise OnChainError(f"interest_rate call failed for {asset_addr[:18]}...: {e!r}") from e
@@ -467,6 +468,7 @@ async def _compute_borrow_and_supply_apr_async(
     contract: Contract,
     asset_addr: str,
     cfg: dict[str, int],
+    block_number: int | str = "latest",
 ) -> tuple[float, float]:
     """
     Async version: compute borrow_apr and supply_apr (decimal 0-1) per Vesu glossary.
@@ -503,7 +505,7 @@ async def _compute_borrow_and_supply_apr_async(
         )
     try:
         ir_result = await contract.functions[POOL_VIEW_INTEREST_RATE].call(
-            addr_int, utilization, last_updated, last_full_util, block_number="latest"
+            addr_int, utilization, last_updated, last_full_util, block_number=block_number
         )
     except Exception as e:
         raise OnChainError(f"interest_rate call failed for {asset_addr[:18]}...: {e!r}") from e
@@ -540,6 +542,7 @@ def get_pool_rates_from_chain(
     if not asset_addresses:
         raise OnChainError("asset_addresses must not be empty")
 
+    block_number = client.get_block_number_sync()
     out: dict[str, dict[str, float]] = {}
     for asset_addr in asset_addresses:
         try:
@@ -548,12 +551,12 @@ def get_pool_rates_from_chain(
             raise OnChainError(f"Invalid asset address {asset_addr[:18]}...: {e}") from e
         try:
             result = contract.functions[POOL_VIEW_ASSET_CONFIG].call_sync(
-                addr_int, block_number="latest"
+                addr_int, block_number=block_number
             )
         except Exception as e:
             raise OnChainError(f"asset_config call failed for {asset_addr[:18]}...: {e!r}") from e
         cfg = _parse_asset_config_result(result)
-        rates = _compute_borrow_and_supply_apr(contract, asset_addr, cfg)
+        rates = _compute_borrow_and_supply_apr(contract, asset_addr, cfg, block_number=block_number)
         supply_apr, borrow_apr = rates
         out[asset_addr] = {"supply_apr": supply_apr, "borrow_apr": borrow_apr}
     return out
@@ -576,6 +579,7 @@ async def get_pool_rates_from_chain_async(
     if not asset_addresses:
         raise OnChainError("asset_addresses must not be empty")
 
+    block_number = await client.get_block_number()
     out: dict[str, dict[str, float]] = {}
     for asset_addr in asset_addresses:
         try:
@@ -584,12 +588,12 @@ async def get_pool_rates_from_chain_async(
             raise OnChainError(f"Invalid asset address {asset_addr[:18]}...: {e}") from e
         try:
             result = await contract.functions[POOL_VIEW_ASSET_CONFIG].call(
-                addr_int, block_number="latest"
+                addr_int, block_number=block_number
             )
         except Exception as e:
             raise OnChainError(f"asset_config call failed for {asset_addr[:18]}...: {e!r}") from e
         cfg = _parse_asset_config_result(result)
-        supply_apr, borrow_apr = await _compute_borrow_and_supply_apr_async(contract, asset_addr, cfg)
+        supply_apr, borrow_apr = await _compute_borrow_and_supply_apr_async(contract, asset_addr, cfg, block_number=block_number)
         out[asset_addr] = {"supply_apr": supply_apr, "borrow_apr": borrow_apr}
     return out
 
